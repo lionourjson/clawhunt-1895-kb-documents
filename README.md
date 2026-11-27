@@ -51,7 +51,7 @@ Scope lines quoted from the order's 【本单范围】 (Chinese original):
 | 10 | 仅知识管理员、运营专员、运营主管可上传 | `app/iam/interface.py` + `app/iam/stub.py`（5+1 个虚构角色行）、`app/kb/service.py::UPLOAD_ROLES` | `tests/test_permissions.py`（8 条） |
 | 11 | 每次上传写审计日志（操作人、文档、版本、文件摘要） | `app/audit/interface.py` + `app/audit/stub.py` | `tests/test_audit.py`（3 条） |
 | 12 | 对象存储与审计接口未就绪时用桩 | `app/dependencies.py`（绑定点集中在这里，见 §7） | 由 §7 的绑定位置证明（代码只依赖 Protocol） |
-| 13 | 交付物：接口代码、请求与响应 schema、对象存储适配器桩、测试、README（权限与限制说明） | 代码见 §2 上文；schema `app/schemas.py`；存储桩 `app/storage/`；测试 57 条；权限与限制说明 §5/§6 | `pytest` 全量 57 passed（§8） |
+| 13 | 交付物：接口代码、请求与响应 schema、对象存储适配器桩、测试、README（权限与限制说明） | 代码见 §2 上文；schema `app/schemas.py`；存储桩 `app/storage/`；测试 77 条；权限与限制说明 §5/§6 | `pytest` 全量 77 passed（本次修订，§8.6） |
 
 ## 3. Repository layout
 
@@ -72,7 +72,7 @@ app/
   models/             AuditMixin base + kb_documents / kb_document_versions /
                       kb_inventory_tasks
 alembic/              env.py + 0001_initial.py (full upgrade/downgrade)
-tests/                7 files, 61 tests, real PostgreSQL 16
+tests/                8 files, 77 tests, real PostgreSQL 16
 scripts/smoke.py      stdlib-only HTTP smoke against a running uvicorn
 ```
 
@@ -156,8 +156,9 @@ Upload permission matrix (roles from the IAM pile; swap §7 for the real one):
 | member_viewer | `user-view-001` | 403 |
 | unknown user | `user-nobody-999` | 403 |
 
-Restrictions: size cap from `KB_MAX_FILE_MB` (default 50 MiB; a bad value
-falls back to 50); only the seven listed extensions; content must match the
+Restrictions: size cap from `KB_MAX_FILE_MB` (default 50 MB = 50,000,000 bytes;
+1 MB is decimal, and a bad value falls back to 50); the upload is counted and hashed
+in 1 MiB chunks without collecting the complete file in application memory; only the seven listed extensions; content must match the
 extension by header sniffing; duplicates inside one document are rejected with
 409; file names are cleaned before they ever reach a storage key; the storage
 pile additionally refuses any key that would escape its root. Upload database
@@ -167,8 +168,8 @@ task, and latest-version pointer, then invokes idempotent external compensation.
 `ObjectStorage.delete(key)` must remove an absent or possibly written object;
 `AuditClient.delete_upload(document_id, version_no)` must remove a possibly
 persisted event. A real adapter must implement both operations with idempotent
-semantics; if compensation itself fails, that failure is attached to the
-original exception for operational handling.
+semantics; if compensation fails, an `ExceptionGroup` carries the original
+operation exception and every compensation exception to the caller.
 
 ## 7. Integration points (piles → real services)
 
@@ -321,7 +322,17 @@ HTTP smoke (`scripts/smoke.py` against the running API):
 SMOKE OK: 9/9 steps passed
 ```
 
-Python bytecode compilation (`python -m compileall -q app tests alembic scripts`) completed with exit status 0.
+### 8.6 Current revision verification
+
+Run from the repository root on Python 3.14.3 against the installed PostgreSQL service; the test fixture creates an isolated test database, wraps each test in a transaction and rolls it back. The full command `python -m pytest -q` returned:
+
+```
+77 passed, 1 warning in 1.04s
+```
+
+The warning is Starlette's `httpx` test-client deprecation notice. A disposable database also completed Alembic `upgrade head`, `downgrade base`, `upgrade head`. The HTTP smoke ran with an isolated storage directory and a 1 MB cap; output ended `SMOKE OK: 9/9 steps passed`. Step 2 uses the `user-km-001` identity from the fixed stub grant; step 7 uses `user-fd-001` (details in §10). The new limit tests accept exactly 1,000,000 bytes and reject 1,000,001 bytes. Compensation tests verify that a failure from cleanup is reported together with the original failure.
+
+Python bytecode compilation (`python -m compileall -q app tests alembic scripts`) completed with exit status 0 in the earlier recorded revision.
 
 ## 9. Hard-constraint compliance
 
@@ -345,6 +356,10 @@ Python bytecode compilation (`python -m compileall -q app tests alembic scripts`
   NULL` PostgreSQL predicate.
 
 ## 10. How to run (stranger → same result)
+
+**Required service: PostgreSQL 16.** The integration agreement specifies PostgreSQL 16 and this project uses PostgreSQL row locks plus a partial unique index; SQLite and offline-only execution are unsupported. The test runner connects to an admin database to create `APP_DATABASE_TEST_URL` when absent. Each pytest case uses a transaction rolled back at teardown; `Base.metadata.create_all` initializes the isolated test database. For migrations or HTTP smoke, create a separate empty database and run Alembic there. Do not point test setup at production data.
+
+The HTTP smoke script sends `X-User-Id: user-km-001` for step 2 and `user-fd-001` for step 7, with org `org-demo` and site `site-east`. `IamStub` maps the former to `knowledge_manager` (201) and the latter to `front_desk` (403), as declared in `app/iam/stub.py`; there is no hidden setup or external IAM account.
 
 ```
 python -m venv .venv

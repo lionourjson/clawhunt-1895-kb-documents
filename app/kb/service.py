@@ -16,6 +16,7 @@ via the AuditClient pile (S2-AUDIT integration point).
 import hashlib
 from dataclasses import dataclass
 from datetime import date
+from typing import BinaryIO
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -33,7 +34,7 @@ from app.errors import (
 from app.identity import UserContext
 from app.iam.interface import IamClient
 from app.kb.associations import AssociationClient, validate_document_associations
-from app.kb.content_types import ALLOWED_EXTENSIONS, detect_kind, extension_of
+from app.kb.content_types import ALLOWED_EXTENSIONS, detect_kind_from_file, extension_of
 from app.kb.filename import sanitize_filename, storage_key
 from app.models.business import KbDocument, KbDocumentVersion, KbInventoryTask
 from app.storage.interface import ObjectStorage
@@ -87,23 +88,27 @@ def _parse_visibility(values: list[str] | None) -> list[str]:
     return out
 
 
-def _read_limited(handle, limit_mb: int) -> bytes:
-    """Stream-read the upload; bail out with 413 as soon as the limit is hit."""
-    limit_bytes = limit_mb * 1024 * 1024
-    parts: list[bytes] = []
+def _read_limited(handle: BinaryIO, limit_mb: int) -> tuple[int, str]:
+    """Hash and count an upload in bounded memory; MB uses decimal bytes."""
+    limit_bytes = limit_mb * 1_000_000
     total = 0
-    while True:
-        chunk = handle.read(_CHUNK)
-        if not chunk:
-            break
-        total += len(chunk)
-        if total > limit_bytes:
-            raise payload_too_large(limit_mb)
-        parts.append(chunk)
-    return b"".join(parts)
+    digest = hashlib.sha256()
+    handle.seek(0)
+    try:
+        while True:
+            chunk = handle.read(_CHUNK)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit_bytes:
+                raise payload_too_large(limit_mb)
+            digest.update(chunk)
+    finally:
+        handle.seek(0)
+    return total, digest.hexdigest()
 
 
-def _check_content(filename: str, data: bytes) -> tuple[str, str, str]:
+def _check_content(filename: str, handle: BinaryIO) -> tuple[str, str, str]:
     """Return (cleaned name, extension, content kind) or raise 415."""
     name = sanitize_filename(filename)
     ext = extension_of(name)
@@ -111,7 +116,7 @@ def _check_content(filename: str, data: bytes) -> tuple[str, str, str]:
         raise unsupported_type(
             f"extension {ext!r} is not one of {sorted(ALLOWED_EXTENSIONS)}"
         )
-    kind = detect_kind(data)
+    kind = detect_kind_from_file(handle)
     if kind is None:
         raise unsupported_type(
             "content type could not be identified from the file header "
@@ -141,12 +146,13 @@ def _store_version(
     auditor: AuditClient,
     user: UserContext,
     document: KbDocument,
-    data: bytes,
+    source: BinaryIO,
+    size_bytes: int,
+    digest: str,
     name: str,
     ext: str,
     kind: str,
 ) -> UploadResult:
-    digest = hashlib.sha256(data).hexdigest()
     key = ""
     storage_attempted = False
     audit_attempted = False
@@ -182,7 +188,7 @@ def _store_version(
             # Mark before calling: a timeout may happen after the remote side
             # persisted the object/event, so compensation must be idempotent.
             storage_attempted = True
-            storage.put(key, data)
+            storage.put_stream(key, source)
 
             version = KbDocumentVersion(
                 org_id=user.org_id,
@@ -193,7 +199,7 @@ def _store_version(
                 file_name=name,
                 file_ext=ext,
                 content_kind=kind,
-                size_bytes=len(data),
+                size_bytes=size_bytes,
                 sha256=digest,
                 storage_key=key,
             )
@@ -221,22 +227,26 @@ def _store_version(
                 operator=user.user_id,
                 document_id=str(document.id),
                 version_no=version_no,
-                file_summary=_file_summary(name, ext, kind, len(data), digest, key),
+                file_summary=_file_summary(name, ext, kind, size_bytes, digest, key),
             )
         except Exception as failure:
-            # The savepoint rolls the document/version/task state back when
-            # this exception leaves the context. External calls are compensated
-            # in reverse order, including calls that timed out ambiguously.
+            # Preserve the original failure and every compensation failure.
+            compensation_errors: list[Exception] = []
             if audit_attempted:
                 try:
                     auditor.delete_upload(str(document.id), version_no)
                 except Exception as compensation_error:
-                    failure.add_note(f"audit compensation failed: {compensation_error!r}")
+                    compensation_errors.append(compensation_error)
             if storage_attempted:
                 try:
                     storage.delete(key)
                 except Exception as compensation_error:
-                    failure.add_note(f"storage compensation failed: {compensation_error!r}")
+                    compensation_errors.append(compensation_error)
+            if compensation_errors:
+                raise ExceptionGroup(
+                    "upload failed and one or more compensations failed",
+                    [failure, *compensation_errors],
+                ) from failure
             raise
 
     return UploadResult(
@@ -246,7 +256,7 @@ def _store_version(
         task_status=task.status,
         storage_key=key,
         file_name=name,
-        size_bytes=len(data),
+        size_bytes=size_bytes,
         content_kind=kind,
         sha256=digest,
     )
@@ -301,8 +311,8 @@ def create_document(
     )
 
     limit_mb = config.kb_max_file_mb()
-    data = _read_limited(upload_file, limit_mb)
-    name, ext, kind = _check_content(file_name, data)
+    size_bytes, digest = _read_limited(upload_file, limit_mb)
+    name, ext, kind = _check_content(file_name, upload_file)
 
     document = KbDocument(
         org_id=user.org_id,
@@ -324,7 +334,10 @@ def create_document(
     with db.begin_nested():
         db.add(document)
         db.flush()  # document.id is generated here — the storage key needs it
-        result = _store_version(db, storage, auditor, user, document, data, name, ext, kind)
+        result = _store_version(
+            db, storage, auditor, user, document, upload_file,
+            size_bytes, digest, name, ext, kind,
+        )
     return result, document
 
 
@@ -352,7 +365,10 @@ def create_version(
         raise not_found("document not found")
 
     limit_mb = config.kb_max_file_mb()
-    data = _read_limited(upload_file, limit_mb)
-    name, ext, kind = _check_content(file_name, data)
+    size_bytes, digest = _read_limited(upload_file, limit_mb)
+    name, ext, kind = _check_content(file_name, upload_file)
 
-    return _store_version(db, storage, auditor, user, document, data, name, ext, kind)
+    return _store_version(
+        db, storage, auditor, user, document, upload_file,
+        size_bytes, digest, name, ext, kind,
+    )

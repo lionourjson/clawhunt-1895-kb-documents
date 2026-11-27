@@ -30,19 +30,39 @@ def _counts(session):
 
 def test_storage_timeout_after_write_rolls_back_new_document(client, api_session, storage, monkeypatch):
     before = _counts(api_session)
-    original_put = storage.put
+    original_put = storage.put_stream
 
-    def write_then_timeout(key, data):
-        original_put(key, data)
+    def write_then_timeout(key, source):
+        original_put(key, source)
         raise TimeoutError("simulated storage timeout after persistence")
 
-    monkeypatch.setattr(storage, "put", write_then_timeout)
+    monkeypatch.setattr(storage, "put_stream", write_then_timeout)
     with pytest.raises(TimeoutError, match="simulated storage timeout"):
         upload(client, HEADERS_KM, "storage-timeout.pdf", minimal_pdf(), doc_form())
 
     assert _counts(api_session) == before
     # The service removes the object even when put raised after writing it.
     assert not any(files for _, _, files in os.walk(storage.root_dir))
+
+
+def test_storage_compensation_failure_preserves_both_errors(client, storage, monkeypatch):
+    original_put = storage.put_stream
+
+    def fail_after_persist(key, source):
+        original_put(key, source)
+        raise TimeoutError("primary storage timeout")
+
+    def fail_delete(key):
+        raise OSError("compensation delete failed")
+
+    monkeypatch.setattr(storage, "put_stream", fail_after_persist)
+    monkeypatch.setattr(storage, "delete", fail_delete)
+    with pytest.raises(ExceptionGroup) as caught:
+        upload(client, HEADERS_KM, "both-fail.pdf", minimal_pdf(), doc_form())
+
+    assert len(caught.value.exceptions) == 2
+    assert isinstance(caught.value.exceptions[0], TimeoutError)
+    assert isinstance(caught.value.exceptions[1], OSError)
 
 
 def test_audit_timeout_after_record_compensates_storage_and_database(client, api_session, storage, audit_stub, monkeypatch):

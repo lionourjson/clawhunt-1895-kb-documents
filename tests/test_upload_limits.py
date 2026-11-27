@@ -18,15 +18,21 @@ def test_oversize_returns_413_when_limit_is_1mb(client, monkeypatch):
     assert body["data"]["limit_mb"] == 1
 
 
-def test_file_at_exact_configured_limit_is_accepted(client, monkeypatch):
-    """Exactly 1 MiB is valid; the size check rejects only larger uploads."""
-    from tests.files import minimal_pdf
-
+def test_file_at_exact_decimal_mb_limit_is_accepted(client, monkeypatch):
+    """Exactly 1 MB (1,000,000 bytes) is accepted."""
     monkeypatch.setenv("KB_MAX_FILE_MB", "1")
-    exact_limit = minimal_pdf(size=1024 * 1024)
+    exact_limit = minimal_pdf(size=1_000_000)
     response = upload(client, HEADERS_KM, "exact.pdf", exact_limit, doc_form())
     assert response.status_code == 201, response.text
-    assert response.json()["data"]["size_bytes"] == 1024 * 1024
+    assert response.json()["data"]["size_bytes"] == 1_000_000
+
+
+def test_file_one_byte_over_decimal_mb_limit_returns_413(client, monkeypatch):
+    monkeypatch.setenv("KB_MAX_FILE_MB", "1")
+    over_limit = minimal_pdf(size=1_000_001)
+    response = upload(client, HEADERS_KM, "over.pdf", over_limit, doc_form())
+    assert response.status_code == 413
+    assert response.json()["data"]["limit_mb"] == 1
 
 
 def test_invalid_env_value_falls_back_to_50(client, monkeypatch):

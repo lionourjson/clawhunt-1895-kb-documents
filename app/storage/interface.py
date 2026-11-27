@@ -7,12 +7,12 @@ path traversal).  The storage itself is not part of this order — the adapter
 below is the interface the real client must satisfy, bound in
 app/dependencies.py (swap the factory function, keep the service unchanged).
 """
-from typing import Protocol
+from typing import BinaryIO, Protocol
 
 
 class ObjectStorage(Protocol):
-    def put(self, key: str, data: bytes) -> str:
-        """Store ``data`` under ``key``; return the storage key (or URI)."""
+    def put_stream(self, key: str, source: BinaryIO) -> str:
+        """Stream a seekable source under ``key``; return its storage key."""
         ...
 
     def exists(self, key: str) -> bool:

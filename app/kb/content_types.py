@@ -50,15 +50,47 @@ def extension_of(filename: str) -> str:
 
 def detect_kind(data: bytes) -> str | None:
     """Real type by header; None when it cannot be identified."""
-    if data.startswith(PDF_MAGIC):
-        return "pdf"
-    if data.startswith(PNG_MAGIC):
-        return "png"
-    if data.startswith(JPG_MAGIC):
-        return "jpg"
-    if data.startswith(ZIP_MAGIC):
-        return _detect_ooxml(data)
-    return _detect_html(data)
+    import io
+
+    return detect_kind_from_file(io.BytesIO(data))
+
+
+def detect_kind_from_file(handle) -> str | None:
+    """Inspect a seekable upload without materializing its whole contents."""
+    start = handle.tell()
+    try:
+        head = handle.read(512)
+        if head.startswith(PDF_MAGIC):
+            return "pdf"
+        if head.startswith(PNG_MAGIC):
+            return "png"
+        if head.startswith(JPG_MAGIC):
+            return "jpg"
+        if head.startswith(ZIP_MAGIC):
+            handle.seek(start)
+            return _detect_ooxml_file(handle)
+        normalized = head.lstrip(b"\xef\xbb\xbf \t\r\n").lower()
+        return "html" if any(normalized.startswith(h) for h in _HTML_HINTS) else None
+    finally:
+        handle.seek(start)
+
+
+def _detect_ooxml_file(handle) -> str | None:
+    try:
+        with zipfile.ZipFile(handle) as zf:
+            actual = next(
+                (name for name in zf.namelist() if name.lower() == "[content_types].xml"),
+                None,
+            )
+            if actual is None:
+                return None
+            head = zf.read(actual)[:65536].decode("utf-8", errors="ignore").lower()
+    except (zipfile.BadZipFile, OSError, ValueError):
+        return None
+    for marker, kind in OOXML_MARKERS:
+        if marker in head:
+            return kind
+    return None
 
 
 def _detect_ooxml(data: bytes) -> str | None:

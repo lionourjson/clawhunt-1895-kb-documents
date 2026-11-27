@@ -33,7 +33,7 @@ STORAGE_DIR = _get("KB_STORAGE_DIR", "var/storage")
 
 
 def kb_max_file_mb() -> int:
-    """Upload size limit in MiB (work order: env var KB_MAX_FILE_MB, default 50)."""
+    """Upload size limit in decimal megabytes (1 MB = 1,000,000 bytes)."""
     raw = _get("KB_MAX_FILE_MB", "50")
     try:
         value = int(raw)

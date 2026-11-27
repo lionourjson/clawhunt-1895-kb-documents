@@ -8,6 +8,8 @@ Root directory comes from KB_STORAGE_DIR (app/config.py) — configuration only
 from environment variables, no absolute machine paths committed.
 """
 import os
+import shutil
+from typing import BinaryIO
 
 from app.config import STORAGE_DIR
 
@@ -22,11 +24,14 @@ class LocalDiskStorage:
             raise ValueError(f"storage key escapes root directory: {key!r}")
         return target
 
-    def put(self, key: str, data: bytes) -> str:
+    def put_stream(self, key: str, source: BinaryIO) -> str:
+        """Copy an upload in bounded chunks instead of buffering it in memory."""
         path = self._path_for(key)
         os.makedirs(os.path.dirname(path), exist_ok=True)
+        source.seek(0)
         with open(path, "wb") as fh:
-            fh.write(data)
+            shutil.copyfileobj(source, fh, length=1024 * 1024)
+        source.seek(0)
         return key
 
     def exists(self, key: str) -> bool:
