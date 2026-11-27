@@ -18,3 +18,11 @@ class AuditClient(Protocol):
     ) -> None:
         """Write one audit record for one successful upload."""
         ...
+
+    def delete_upload(self, document_id: str, version_no: int) -> None:
+        """Compensate an upload attempt, including an uncertain timed-out write.
+
+        Implementations must be idempotent and remove the record identified by
+        the document/version pair if it was persisted.
+        """
+        ...

@@ -18,3 +18,7 @@ class ObjectStorage(Protocol):
     def exists(self, key: str) -> bool:
         """Whether the key has been written (used by tests / smoke checks)."""
         ...
+
+    def delete(self, key: str) -> None:
+        """Delete a possibly written object; must be safe if it is absent."""
+        ...

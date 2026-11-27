@@ -146,60 +146,98 @@ def _store_version(
     kind: str,
 ) -> UploadResult:
     digest = hashlib.sha256(data).hexdigest()
-    dup = db.scalar(
-        select(KbDocumentVersion)
-        .where(
-            KbDocumentVersion.document_id == document.id,
-            KbDocumentVersion.sha256 == digest,
-            KbDocumentVersion.deleted_at.is_(None),
-        )
-        .limit(1)
-    )
-    if dup is not None:
-        raise duplicate_content(str(document.id), dup.version_no, digest)
-
+    key = ""
+    storage_attempted = False
+    audit_attempted = False
     version_no = document.latest_version_no + 1
-    key = storage_key(str(user.org_id), str(document.id), version_no, name)
-    storage.put(key, data)
 
-    version = KbDocumentVersion(
-        org_id=user.org_id,
-        site_id=user.site_id,
-        created_by=user.user_id,
-        document_id=document.id,
-        version_no=version_no,
-        file_name=name,
-        file_ext=ext,
-        content_kind=kind,
-        size_bytes=len(data),
-        sha256=digest,
-        storage_key=key,
-    )
-    db.add(version)
-    db.flush()
+    # Serialize all version allocations for a document.  The second request
+    # refreshes the row after acquiring the lock, then sees the first digest.
+    with db.begin_nested():
+        locked_document = db.scalar(
+            select(KbDocument)
+            .where(KbDocument.id == document.id)
+            .with_for_update()
+        )
+        if locked_document is None:
+            raise not_found("document not found")
+        db.refresh(document)
 
-    task = KbInventoryTask(
-        org_id=user.org_id,
-        site_id=user.site_id,
-        created_by=user.user_id,
-        document_id=document.id,
-        version_id=version.id,
-        version_no=version_no,
-        task_kind=INVENTORY_TASK_KIND,
-        status=INVENTORY_STATUS_QUEUED,
-    )
-    db.add(task)
-    db.flush()
+        dup = db.scalar(
+            select(KbDocumentVersion)
+            .where(
+                KbDocumentVersion.document_id == document.id,
+                KbDocumentVersion.sha256 == digest,
+                KbDocumentVersion.deleted_at.is_(None),
+            )
+            .limit(1)
+        )
+        if dup is not None:
+            raise duplicate_content(str(document.id), dup.version_no, digest)
 
-    document.latest_version_no = version_no
-    document.latest_sha256 = digest
+        version_no = document.latest_version_no + 1
+        key = storage_key(str(user.org_id), str(document.id), version_no, name)
+        try:
+            # Mark before calling: a timeout may happen after the remote side
+            # persisted the object/event, so compensation must be idempotent.
+            storage_attempted = True
+            storage.put(key, data)
 
-    auditor.record_upload(
-        operator=user.user_id,
-        document_id=str(document.id),
-        version_no=version_no,
-        file_summary=_file_summary(name, ext, kind, len(data), digest, key),
-    )
+            version = KbDocumentVersion(
+                org_id=user.org_id,
+                site_id=user.site_id,
+                created_by=user.user_id,
+                document_id=document.id,
+                version_no=version_no,
+                file_name=name,
+                file_ext=ext,
+                content_kind=kind,
+                size_bytes=len(data),
+                sha256=digest,
+                storage_key=key,
+            )
+            db.add(version)
+            db.flush()
+
+            task = KbInventoryTask(
+                org_id=user.org_id,
+                site_id=user.site_id,
+                created_by=user.user_id,
+                document_id=document.id,
+                version_id=version.id,
+                version_no=version_no,
+                task_kind=INVENTORY_TASK_KIND,
+                status=INVENTORY_STATUS_QUEUED,
+            )
+            db.add(task)
+            db.flush()
+
+            document.latest_version_no = version_no
+            document.latest_sha256 = digest
+
+            audit_attempted = True
+            auditor.record_upload(
+                operator=user.user_id,
+                document_id=str(document.id),
+                version_no=version_no,
+                file_summary=_file_summary(name, ext, kind, len(data), digest, key),
+            )
+        except Exception as failure:
+            # The savepoint rolls the document/version/task state back when
+            # this exception leaves the context. External calls are compensated
+            # in reverse order, including calls that timed out ambiguously.
+            if audit_attempted:
+                try:
+                    auditor.delete_upload(str(document.id), version_no)
+                except Exception as compensation_error:
+                    failure.add_note(f"audit compensation failed: {compensation_error!r}")
+            if storage_attempted:
+                try:
+                    storage.delete(key)
+                except Exception as compensation_error:
+                    failure.add_note(f"storage compensation failed: {compensation_error!r}")
+            raise
+
     return UploadResult(
         document_id=str(document.id),
         version_no=version_no,
@@ -271,10 +309,12 @@ def create_document(
         effective_to=d_to,
         latest_version_no=0,
     )
-    db.add(document)
-    db.flush()  # document.id is generated here — the storage key needs it
-
-    result = _store_version(db, storage, auditor, user, document, data, name, ext, kind)
+    # Include the new document row in the savepoint too; storage/audit failure
+    # must not leave an empty catalog entry behind.
+    with db.begin_nested():
+        db.add(document)
+        db.flush()  # document.id is generated here — the storage key needs it
+        result = _store_version(db, storage, auditor, user, document, data, name, ext, kind)
     return result, document
 
 

@@ -25,5 +25,15 @@ class AuditStub:
             }
         )
 
+    def delete_upload(self, document_id: str, version_no: int) -> None:
+        """Idempotently remove a possibly persisted upload audit entry."""
+        self.entries[:] = [
+            entry for entry in self.entries
+            if not (
+                entry["document_id"] == document_id
+                and entry["version_no"] == version_no
+            )
+        ]
+
     def reset(self) -> None:
         self.entries.clear()

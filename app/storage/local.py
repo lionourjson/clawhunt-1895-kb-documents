@@ -31,3 +31,11 @@ class LocalDiskStorage:
 
     def exists(self, key: str) -> bool:
         return os.path.isfile(self._path_for(key))
+
+    def delete(self, key: str) -> None:
+        """Remove an object during compensation; missing keys are already clean."""
+        path = self._path_for(key)
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            return

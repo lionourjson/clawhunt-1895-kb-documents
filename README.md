@@ -72,13 +72,18 @@ app/
   models/             AuditMixin base + kb_documents / kb_document_versions /
                       kb_inventory_tasks
 alembic/              env.py + 0001_initial.py (full upgrade/downgrade)
-tests/                6 files, 57 tests, real PostgreSQL 16
+tests/                7 files, 61 tests, real PostgreSQL 16
 scripts/smoke.py      stdlib-only HTTP smoke against a running uvicorn
 ```
 
 ## 4. Check order (each step returns the work-order status)
 
-`permission(403) → field validation(400) → size(413) → content type/extension(415) → sha256 duplicate(409) → store`
+`permission(403) → field validation(400) → size(413) → content type/extension(415) → lock document row → sha256 duplicate(409) → store`
+
+Version uploads lock the owning PostgreSQL document row before checking the
+hash and assigning the next version number. Concurrent identical requests are
+serialized: the winner commits, and the following request returns 409 with the
+winner's version number.
 
 * create_document additionally returns 404 never (new document); versions on a
   missing / non-UUID / soft-deleted document → 40400 / 40000 / 40400.
@@ -155,7 +160,15 @@ Restrictions: size cap from `KB_MAX_FILE_MB` (default 50 MiB; a bad value
 falls back to 50); only the seven listed extensions; content must match the
 extension by header sniffing; duplicates inside one document are rejected with
 409; file names are cleaned before they ever reach a storage key; the storage
-pile additionally refuses any key that would escape its root.
+pile additionally refuses any key that would escape its root. Upload database
+changes run inside savepoints. If storage or audit raises (including a timeout
+whose remote result is uncertain), the service rolls back the document/version,
+task, and latest-version pointer, then invokes idempotent external compensation.
+`ObjectStorage.delete(key)` must remove an absent or possibly written object;
+`AuditClient.delete_upload(document_id, version_no)` must remove a possibly
+persisted event. A real adapter must implement both operations with idempotent
+semantics; if compensation itself fails, that failure is attached to the
+original exception for operational handling.
 
 ## 7. Integration points (piles → real services)
 
@@ -255,19 +268,21 @@ $ psql -U postgres -c "select version();"
  PostgreSQL 16.10, compiled by Visual C++ build 1944, 64-bit
 ```
 
-### 8.5 Verification in the current delivery run
+### 8.5 Verification records
 
-Environment: Python 3.14.3, pytest 8.4.2, PostgreSQL 16.10. The full suite and HTTP smoke both ran against PostgreSQL; migration round-trip was run in a fresh task-specific database. Outputs below are from this delivery run.
+The migration round-trip and 9-step HTTP smoke below were run during the first delivery revision; they were not rerun during this second revision. This round used Python 3.14.3, pytest 8.4.2, and PostgreSQL 16.10.
 
-Full suite (command run from the repository root with the prepared project interpreter):
+Full suite (`python -m pytest -q`, from the repository root):
 
 ```
-57 passed, 1 warning in 0.76s
+61 passed, 1 warning in 0.86s
 ```
 
-The warning is Starlette's `anyio.abc.BlockingPortal` deprecation from its test client.
+The suite includes four new PostgreSQL/HTTP tests for concurrent duplicate requests and storage/audit failure compensation. The warning is Starlette's test-client deprecation notice recommending `httpx2`.
 
-Migration round-trip (`alembic upgrade head`, `alembic downgrade base`, `alembic upgrade head`):
+`python -m compileall -q app tests alembic scripts` completed with exit status 0; `git diff --check` reported no whitespace errors.
+
+Migration round-trip (`alembic upgrade head`, `alembic downgrade base`, `alembic upgrade head`) from the first revision:
 
 ```
 INFO  [alembic.runtime.migration] Running upgrade  -> 0001, Initial migration for order #1895.
