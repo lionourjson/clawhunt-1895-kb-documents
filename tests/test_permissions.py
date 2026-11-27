@@ -21,6 +21,23 @@ def test_front_desk_is_403(client):
     assert response.json()["code"] == 40300
 
 
+def test_front_desk_gets_403_before_malformed_multipart_is_parsed(client):
+    response = client.post(
+        "/api/kb/documents",
+        headers={**HEADERS_FD, "Content-Type": "multipart/form-data; boundary=broken"},
+        content=b"not a valid multipart body",
+    )
+    assert response.status_code == 403
+    assert response.json()["code"] == 40300
+
+
+def test_front_desk_gets_403_before_file_size_or_type_checks(client, monkeypatch):
+    monkeypatch.setenv("KB_MAX_FILE_MB", "1")
+    response = upload(client, HEADERS_FD, "payload.pdf", b"MZ" + b"x" * 1_100_000, doc_form())
+    assert response.status_code == 403
+    assert response.json()["code"] == 40300
+
+
 def test_member_viewer_is_403(client):
     response = upload(client, HEADERS_VIEW, "handbook.pdf", minimal_pdf(), doc_form())
     assert response.status_code == 403

@@ -12,6 +12,7 @@ Envelope convention (same as orders #1873 / #1887):
 - HTTPException(status)      -> HTTP status, code status*100
 - RequestValidationError     -> HTTP 422, code 42200
 """
+import inspect
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, Form, HTTPException, Request, UploadFile
@@ -39,6 +40,37 @@ from app.models.business import KbDocument, KbDocumentVersion
 from app.storage.interface import ObjectStorage
 
 app = FastAPI(title="Member Space Platform · Knowledge document upload & versions (#1895)")
+
+
+@app.middleware("http")
+async def authorize_upload_before_body_parse(request: Request, call_next):
+    """Reject known unauthorized uploaders before FastAPI parses multipart data."""
+    path = request.url.path
+    version_prefix = "/api/kb/documents/"
+    is_upload = request.method == "POST" and (
+        path == "/api/kb/documents"
+        or (path.startswith(version_prefix) and path.endswith("/versions"))
+    )
+    org_id = request.headers.get("x-org-id")
+    user_id = request.headers.get("x-user-id")
+    if is_upload and org_id and user_id:
+        user = UserContext(
+            user_id=user_id,
+            org_id=org_id,
+            site_id=request.headers.get("x-site-id", "site-global"),
+        )
+        provider = request.app.dependency_overrides.get(get_iam_client, get_iam_client)
+        iam = provider()
+        if inspect.isawaitable(iam):
+            iam = await iam
+        try:
+            service.uploader_roles(iam, user)
+        except AppError as exc:
+            return JSONResponse(
+                status_code=exc.status_code,
+                content=_envelope(code=exc.code, message=exc.message, data=exc.data),
+            )
+    return await call_next(request)
 
 
 def _envelope(code: int = 0, message: str = "ok", data=None, meta=None) -> dict:

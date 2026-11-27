@@ -28,7 +28,7 @@ passing test with its real output shown in §8.
 | # | Criterion (verbatim, platform EN) | Chinese original (order source) | Implementation | Evidence (words) | Test |
 |---|---|---|---|---|---|
 | 1 | Rename the exe file to .pdf upload and return to 415 (test) | exe 文件改名为 .pdf 上传返回 415（测试） | `app/kb/content_types.py` sniffs the header: `MZ` is not a known magic → 415; envelope code 41500 | `POST /api/kb/documents` with `looks-like.pdf` carrying an `MZ` header returns HTTP 415, body `{"code":41500,"message":"content type could not be identified from the file header ..."}` | `tests/test_content_type.py::test_exe_renamed_to_pdf_is_rejected_with_415` |
-| 2 | Exceeding KB_MAX_FILE_MB returned 413; a second upload of the same file returned 409 (test) | 超过 KB_MAX_FILE_MB 返回 413；同一文件第二次上传返回 409（测试） | limit read per call from env (`app/config.py:kb_max_file_mb`), streamed read bails out at limit+1 byte (`app/kb/service.py:_read_limited`); duplicate check queries `kb_document_versions` inside the same document and returns `existing_version_no` (`app/kb/service.py:_store_version`) | with `KB_MAX_FILE_MB=1`, a 1.2 MB PDF returns HTTP 413 `{"code":41300,"data":{"limit_mb":1}}`; re-uploading the identical file to `/api/kb/documents/{id}/versions` returns HTTP 409 `{"code":40900,"data":{"existing_version_no":1,"sha256":"..."}}` | `tests/test_upload_limits.py::test_oversize_returns_413_when_limit_is_1mb`, `::test_second_upload_of_same_file_returns_409_with_existing_version` (+5 more in the file) |
+| 2 | Exceeding KB_MAX_FILE_MB returned 413; a second upload of the same file returned 409 (test) | 超过 KB_MAX_FILE_MB 返回 413；同一文件第二次上传返回 409（测试） | limit read per call from env (`app/config.py:kb_max_file_mb`), the original multipart stream is read once into a bounded spool and bails out at limit+1 byte (`app/kb/service.py:_stage_upload`); duplicate check queries `kb_document_versions` inside the same document and returns `existing_version_no` (`app/kb/service.py:_store_version`) | with `KB_MAX_FILE_MB=1`, a 1.2 MB PDF returns HTTP 413 `{"code":41300,"data":{"limit_mb":1}}`; re-uploading the identical file to `/api/kb/documents/{id}/versions` returns HTTP 409 `{"code":40900,"data":{"existing_version_no":1,"sha256":"..."}}` | `tests/test_upload_limits.py::test_oversize_returns_413_when_limit_is_1mb`, `::test_second_upload_of_same_file_returns_409_with_existing_version` (+5 more in the file) |
 | 3 | The front desk account call returns 403; the knowledge manager call returns 201 and generates a queued task (test) | 前台账号调用返回 403；知识管理员调用返回 201 并生成 queued 任务（测试） | roles come from the IAM pile (`app/iam/stub.py`); only `knowledge_manager`, `operation_specialist`, `operation_manager` pass (`app/kb/service.py:uploader_roles`, `UPLOAD_ROLES`); every successful upload inserts a `kb_inventory_tasks` row with `status='queued'` | front-desk user (`user-fd-001`) gets HTTP 403 `{"code":40300}`; knowledge manager gets HTTP 201 with `data.task_status=="queued"`, and the DB row queried by `task_id` has `status=queued`, `task_kind=kb_ingest` | `tests/test_permissions.py::test_front_desk_is_403`, `::test_knowledge_manager_gets_201_and_queued_task` (+6 more) |
 | 4 | Write an audit record for every successful upload (assertion) | 每次成功上传写审计记录（断言）（操作人、文档、版本、文件摘要） | `AuditClient` interface + `AuditStub` (`app/audit/`) records `operator / document_id / version_no / file_summary{file_name, size_bytes, sha256, content_kind, storage_key}`; called only in `_store_version` after a successful store | after one create + one version upload the stub holds exactly 2 entries with the right operator, document, version numbers and the sha256 of the uploaded bytes; failed attempts (403/415/404) add none | `tests/test_audit.py::test_create_writes_one_audit_record`, `::test_version_upload_writes_a_second_audit_record`, `::test_failed_attempts_do_not_audit` |
 | 5 | The storage key is cleaned when the file name contains../ (unit test) | 文件名包含 ../ 时存储键做清洗（单元测试） | pure functions in `app/kb/filename.py` (`sanitize_filename`, `storage_key`); separators `/` and `\` are split off, `:` removed, `.`/`..`/empty fall back to `file` | `sanitize_filename("../../evil.pdf") == "evil.pdf"`; key layout `kb/{org_id}/{document_id}/{version_no}/{name}`; the API test uploads `../../evil.pdf` and gets `kb/org-demo/{document_id}/1/evil.pdf` | `tests/test_filename.py` (11 unit tests), `tests/test_documents_flow.py::test_upload_with_traversal_filename_cleans_key_and_name` |
@@ -43,15 +43,15 @@ Scope lines quoted from the order's 【本单范围】 (Chinese original):
 | 2 | `POST /api/kb/documents/{id}/versions`（上传新版本） | `app/main.py::create_document_version` | `tests/test_documents_flow.py::test_new_version_increments_and_latest_pointer_moves` |
 | 3 | 允许类型 pdf、docx、pptx、xlsx、html、png、jpg，按文件头魔数探测真实类型 | `app/kb/content_types.py::detect_kind`（pdf/png/jpg 魔数；OOXML 三兄弟读 ZIP 内 `[Content_Types].xml` 区分；html 文本头嗅探） | `tests/test_content_type.py::test_every_allowed_kind_is_accepted` (7 params), `::test_detect_kind_unit_samples` |
 | 4 | 扩展名与内容不符返回 415 | `app/kb/service.py::_check_content`（扩展名不在白名单 / 魔数未知 / 两者不一致 → 41500） | `tests/test_content_type.py::test_exe_renamed_to_pdf_is_rejected_with_415`, `::test_docx_renamed_to_pdf_is_rejected_with_415`, `::test_pdf_renamed_to_png_is_rejected_with_415`, `::test_unlisted_extension_txt_is_rejected_with_415`, `::test_missing_extension_is_rejected_with_415` |
-| 5 | 大小上限读环境变量 KB_MAX_FILE_MB（默认 50），超出返回 413 | `app/config.py::kb_max_file_mb` + `app/kb/service.py::_read_limited`（流式，超限即停，不整读大文件） | `tests/test_upload_limits.py::test_oversize_returns_413_when_limit_is_1mb`, `::test_same_file_passes_when_limit_is_default_50`, `::test_invalid_env_value_falls_back_to_50` |
+| 5 | 大小上限读环境变量 KB_MAX_FILE_MB（默认 50），超出返回 413 | `app/config.py::kb_max_file_mb` + `app/kb/service.py::_stage_upload`（原始流单次读取至有界临时 spool，超限最多读取至 limit+1） | `tests/test_upload_limits.py::test_oversize_returns_413_when_limit_is_1mb`, `::test_same_file_passes_when_limit_is_default_50`, `::test_invalid_env_value_falls_back_to_50` |
 | 6 | 同一文档内 sha256 重复返回 409 并给出已有版本号 | `app/kb/service.py::_store_version`；数据库层再加部分唯一索引 `uq_kb_versions_doc_sha256 (document_id, sha256) WHERE deleted_at IS NULL` | `tests/test_upload_limits.py::test_second_upload_of_same_file_returns_409_with_existing_version`, `::test_duplicate_creates_no_extra_version`, `::test_older_version_content_conflicts_after_v2`, `::test_same_content_in_another_document_is_allowed` |
 | 7 | 文件写入客户对象存储，键 `kb/{org_id}/{document_id}/{version_no}/原文件名` | `app/storage/interface.py`（`ObjectStorage` Protocol）+ `app/storage/local.py`（`LocalDiskStorage` 桩，根目录 `KB_STORAGE_DIR`，双层防穿越） | `tests/test_documents_flow.py::test_storage_layout_matches_the_work_order_key`, `::test_multi_version_storage_keys_per_version` |
 | 8 | 文件名做路径穿越清洗 | `app/kb/filename.py` | `tests/test_filename.py`（11 条单元测试） |
 | 9 | 成功后创建入库任务（状态 queued） | `app/models/business.py::KbInventoryTask`（`status='queued'`，`task_kind='kb_ingest'`），每次上传（建文档/新版本）各一条 | `tests/test_permissions.py::test_knowledge_manager_gets_201_and_queued_task`, `tests/test_upload_limits.py::test_duplicate_creates_no_extra_version` |
-| 10 | 仅知识管理员、运营专员、运营主管可上传 | `app/iam/interface.py` + `app/iam/stub.py`（5+1 个虚构角色行）、`app/kb/service.py::UPLOAD_ROLES` | `tests/test_permissions.py`（8 条） |
+| 10 | 仅知识管理员、运营专员、运营主管可上传 | `app/iam/interface.py` + `app/iam/stub.py`（5+1 个虚构角色行）、`app/kb/service.py::UPLOAD_ROLES` | `tests/test_permissions.py`（10 条；含授权先于 multipart 解析的回归测试） |
 | 11 | 每次上传写审计日志（操作人、文档、版本、文件摘要） | `app/audit/interface.py` + `app/audit/stub.py` | `tests/test_audit.py`（3 条） |
 | 12 | 对象存储与审计接口未就绪时用桩 | `app/dependencies.py`（绑定点集中在这里，见 §7） | 由 §7 的绑定位置证明（代码只依赖 Protocol） |
-| 13 | 交付物：接口代码、请求与响应 schema、对象存储适配器桩、测试、README（权限与限制说明） | 代码见 §2 上文；schema `app/schemas.py`；存储桩 `app/storage/`；测试 77 条；权限与限制说明 §5/§6 | `pytest` 全量 77 passed（本次修订，§8.6） |
+| 13 | 交付物：接口代码、请求与响应 schema、对象存储适配器桩、测试、README（权限与限制说明） | 代码见 §2 上文；schema `app/schemas.py`；存储桩 `app/storage/`；当前测试 81 条；权限与限制说明 §5/§6 | `pytest` 全量 81 passed（当前安全修订，§8.7） |
 
 ## 3. Repository layout
 
@@ -72,13 +72,15 @@ app/
   models/             AuditMixin base + kb_documents / kb_document_versions /
                       kb_inventory_tasks
 alembic/              env.py + 0001_initial.py (full upgrade/downgrade)
-tests/                8 files, 77 tests, real PostgreSQL 16
+tests/                pytest suite (81 tests in current revision), real PostgreSQL 16
 scripts/smoke.py      stdlib-only HTTP smoke against a running uvicorn
 ```
 
 ## 4. Check order (each step returns the work-order status)
 
-`permission(403) → field validation(400) → size(413) → content type/extension(415) → lock document row → sha256 duplicate(409) → store`
+`upload-route IAM gate before body parsing (403) → service IAM check (403) → field validation (400) → one-pass multipart staging/hash/size (413) → staged-copy content type/extension (415) → lock document row → sha256 duplicate (409) → store`
+
+`authorize_upload_before_body_parse` is ASGI middleware and uses the same IAM dependency override as the route; known unauthorized callers are rejected before FastAPI parses multipart fields. Missing identity headers continue to the normal 422 request validation. The service then reads the original upload handle once into a size-bounded `SpooledTemporaryFile`; SHA-256 is computed in that same pass. Type detection reads the staged copy and storage consumes that copy, so neither operation rewinds or rereads the original multipart handle.
 
 Version uploads lock the owning PostgreSQL document row before checking the
 hash and assigning the next version number. Concurrent identical requests are
@@ -322,17 +324,24 @@ HTTP smoke (`scripts/smoke.py` against the running API):
 SMOKE OK: 9/9 steps passed
 ```
 
-### 8.6 Current revision verification
+### 8.6 Previous revision verification (historical)
 
-Run from the repository root on Python 3.14.3 against the installed PostgreSQL service; the test fixture creates an isolated test database, wraps each test in a transaction and rolls it back. The full command `python -m pytest -q` returned:
+This section records the earlier 77-test revision and its previous smoke and migration runs. The current revision's commands and raw outcomes are in §8.7.
+
+### 8.7 Current security-fix verification
+
+Python 3.14.3 and PostgreSQL 16.10. Tests use the isolated database `clawhunt_1895_test`, created by the fixture via the admin connection; each case runs in a rolled-back transaction. Command:
 
 ```
-77 passed, 1 warning in 1.04s
+APP_DATABASE_ADMIN_URL='postgresql+psycopg://postgres@127.0.0.1:5432/postgres' APP_DATABASE_TEST_URL='postgresql+psycopg://postgres@127.0.0.1:5432/clawhunt_1895_test' python -m pytest -q
+........................................................................ [ 88%]
+.........                                                                [100%]
+======================== 81 passed, 1 warning in 1.51s =========================
 ```
 
-The warning is Starlette's `httpx` test-client deprecation notice. A disposable database also completed Alembic `upgrade head`, `downgrade base`, `upgrade head`. The HTTP smoke ran with an isolated storage directory and a 1 MB cap; output ended `SMOKE OK: 9/9 steps passed`. Step 2 uses the `user-km-001` identity from the fixed stub grant; step 7 uses `user-fd-001` (details in §10). The new limit tests accept exactly 1,000,000 bytes and reject 1,000,001 bytes. Compensation tests verify that a failure from cleanup is reported together with the original failure.
+The warning is Starlette's test-client deprecation notice recommending `httpx2`. New assertions verify that unauthorized callers receive 403 before malformed multipart, oversized content, or invalid file type is parsed, and that the original stream is never rewound while oversize reads stop at limit plus one byte.
 
-Python bytecode compilation (`python -m compileall -q app tests alembic scripts`) completed with exit status 0 in the earlier recorded revision.
+PostgreSQL migration round trip used isolated database `clawhunt_1895_migration`: `python -m alembic upgrade head`, `python -m alembic downgrade base`, then `python -m alembic upgrade head`; each returned exit status 0. The HTTP smoke ran against this revision on an isolated port, database and storage path with `KB_MAX_FILE_MB=1`; nine cases passed: health 200, allowed upload 201/queued, detail 200, disguised exe 415, oversize 413, duplicate 409, front desk 403, traversal name cleaned, missing identity 422. Terminal ended `SMOKE OK: 9/9 steps passed`.
 
 ## 9. Hard-constraint compliance
 

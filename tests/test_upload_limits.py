@@ -5,7 +5,7 @@ import io
 import pytest
 
 from app.errors import AppError
-from app.kb.service import _read_limited
+from app.kb.service import _stage_upload
 
 from tests.files import minimal_pdf
 from tests.helpers import doc_form, sha256, upload
@@ -23,27 +23,30 @@ def test_oversize_returns_413_when_limit_is_1mb(client, monkeypatch):
     assert body["data"]["limit_mb"] == 1
 
 
-def test_streaming_size_guard_stops_at_limit_plus_one_byte():
-    class TrackedStream(io.BytesIO):
+def test_upload_stream_is_read_once_without_rewind_and_stops_at_limit_plus_one():
+    class OnePassStream:
         def __init__(self, data):
-            super().__init__(data)
+            self.reader = io.BytesIO(data)
             self.read_requests = []
             self.bytes_returned = 0
 
         def read(self, size=-1):
             self.read_requests.append(size)
-            result = super().read(size)
+            result = self.reader.read(size)
             self.bytes_returned += len(result)
             return result
 
-    stream = TrackedStream(b"%PDF-" + b"x" * 2_000_000)
+        def seek(self, *args):
+            raise AssertionError("original multipart stream must not be rewound")
+
+    stream = OnePassStream(b"%PDF-" + b"x" * 2_000_000)
     with pytest.raises(AppError) as caught:
-        _read_limited(stream, 1)
+        with _stage_upload(stream, 1):
+            pytest.fail("oversized data must be rejected before staging completes")
 
     assert caught.value.status_code == 413
     assert stream.bytes_returned == 1_000_001
     assert max(stream.read_requests) <= 1_000_001
-    assert stream.tell() == 0
 
 
 def test_file_at_exact_decimal_mb_limit_is_accepted(client, monkeypatch):

@@ -14,9 +14,11 @@ updated, one kb_inventory_tasks row with status "queued", and one audit record
 via the AuditClient pile (S2-AUDIT integration point).
 """
 import hashlib
+import tempfile
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date
-from typing import BinaryIO
+from typing import BinaryIO, Iterator
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -88,13 +90,13 @@ def _parse_visibility(values: list[str] | None) -> list[str]:
     return out
 
 
-def _read_limited(handle: BinaryIO, limit_mb: int) -> tuple[int, str]:
-    """Hash and count an upload in bounded memory; MB uses decimal bytes."""
+@contextmanager
+def _stage_upload(handle: BinaryIO, limit_mb: int) -> Iterator[tuple[BinaryIO, int, str]]:
+    """Read the multipart stream once into a bounded spool while hashing it."""
     limit_bytes = limit_mb * 1_000_000
     total = 0
     digest = hashlib.sha256()
-    handle.seek(0)
-    try:
+    with tempfile.SpooledTemporaryFile(max_size=_CHUNK, mode="w+b") as staged:
         while True:
             # Read at most one byte beyond the remaining allowance so an
             # oversized upload is rejected without buffering a full extra chunk.
@@ -105,10 +107,10 @@ def _read_limited(handle: BinaryIO, limit_mb: int) -> tuple[int, str]:
             total += len(chunk)
             if total > limit_bytes:
                 raise payload_too_large(limit_mb)
+            staged.write(chunk)
             digest.update(chunk)
-    finally:
-        handle.seek(0)
-    return total, digest.hexdigest()
+        staged.seek(0)
+        yield staged, total, digest.hexdigest()
 
 
 def _check_content(filename: str, handle: BinaryIO) -> tuple[str, str, str]:
@@ -314,34 +316,34 @@ def create_document(
     )
 
     limit_mb = config.kb_max_file_mb()
-    size_bytes, digest = _read_limited(upload_file, limit_mb)
-    name, ext, kind = _check_content(file_name, upload_file)
+    with _stage_upload(upload_file, limit_mb) as (staged, size_bytes, digest):
+        name, ext, kind = _check_content(file_name, staged)
 
-    document = KbDocument(
-        org_id=user.org_id,
-        site_id=user.site_id,
-        created_by=user.user_id,
-        space_id=space_id.strip(),
-        category_id=category_id.strip(),
-        title=title.strip(),
-        owner_staff_id=owner_staff_id.strip(),
-        audience=audience,
-        visibility_roles=_parse_visibility(visibility_roles),
-        visibility_sites=_parse_visibility(visibility_sites),
-        effective_from=d_from,
-        effective_to=d_to,
-        latest_version_no=0,
-    )
-    # Include the new document row in the savepoint too; storage/audit failure
-    # must not leave an empty catalog entry behind.
-    with db.begin_nested():
-        db.add(document)
-        db.flush()  # document.id is generated here — the storage key needs it
-        result = _store_version(
-            db, storage, auditor, user, document, upload_file,
-            size_bytes, digest, name, ext, kind,
+        document = KbDocument(
+            org_id=user.org_id,
+            site_id=user.site_id,
+            created_by=user.user_id,
+            space_id=space_id.strip(),
+            category_id=category_id.strip(),
+            title=title.strip(),
+            owner_staff_id=owner_staff_id.strip(),
+            audience=audience,
+            visibility_roles=_parse_visibility(visibility_roles),
+            visibility_sites=_parse_visibility(visibility_sites),
+            effective_from=d_from,
+            effective_to=d_to,
+            latest_version_no=0,
         )
-    return result, document
+        # Include the new document row in the savepoint too; storage/audit failure
+        # must not leave an empty catalog entry behind.
+        with db.begin_nested():
+            db.add(document)
+            db.flush()  # document.id is generated here — the storage key needs it
+            result = _store_version(
+                db, storage, auditor, user, document, staged,
+                size_bytes, digest, name, ext, kind,
+            )
+        return result, document
 
 
 def create_version(
@@ -368,10 +370,9 @@ def create_version(
         raise not_found("document not found")
 
     limit_mb = config.kb_max_file_mb()
-    size_bytes, digest = _read_limited(upload_file, limit_mb)
-    name, ext, kind = _check_content(file_name, upload_file)
-
-    return _store_version(
-        db, storage, auditor, user, document, upload_file,
-        size_bytes, digest, name, ext, kind,
-    )
+    with _stage_upload(upload_file, limit_mb) as (staged, size_bytes, digest):
+        name, ext, kind = _check_content(file_name, staged)
+        return _store_version(
+            db, storage, auditor, user, document, staged,
+            size_bytes, digest, name, ext, kind,
+        )
