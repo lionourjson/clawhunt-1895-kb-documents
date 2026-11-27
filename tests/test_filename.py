@@ -19,7 +19,7 @@ def test_absolute_posix_path():
 
 
 def test_absolute_windows_path_with_drive():
-    assert sanitize_filename("C:\\Users\\x\\a.png") == "a.png"
+    assert sanitize_filename("C:\\docs\\archive\\a.png") == "a.png"
 
 
 def test_dotdot_only_falls_back():
