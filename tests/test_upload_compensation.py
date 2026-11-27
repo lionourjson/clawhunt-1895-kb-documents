@@ -5,6 +5,7 @@ from threading import Barrier
 from uuid import UUID
 
 import pytest
+from fastapi import Request
 from fastapi.testclient import TestClient
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import sessionmaker
@@ -12,6 +13,7 @@ from sqlalchemy.orm import sessionmaker
 from app import dependencies as app_deps
 from app.audit.stub import AuditStub
 from app.iam.stub import IamStub
+from app.identity import UserContext
 from app.main import app
 from app.models.business import KbDocument, KbDocumentVersion, KbInventoryTask
 from app.storage.local import LocalDiskStorage
@@ -122,6 +124,14 @@ def test_concurrent_duplicate_versions_return_one_201_and_one_409(pg_engine, tmp
         finally:
             session.close()
 
+    def test_user_context(request: Request):
+        return UserContext(
+            user_id=request.headers["x-user-id"],
+            org_id=request.headers["x-org-id"],
+            site_id=request.headers.get("x-site-id", "site-global"),
+        )
+
+    app.dependency_overrides[app_deps.get_user_context] = test_user_context
     app.dependency_overrides[app_deps.get_session] = request_session
     app.dependency_overrides[app_deps.get_storage] = lambda: storage
     app.dependency_overrides[app_deps.get_audit_client] = lambda: audit_stub

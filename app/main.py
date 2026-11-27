@@ -3,8 +3,8 @@ version endpoints with header-magic content detection, size limit, duplicate
 detection, storage-key cleaning, upload-permission roles, ingestion task and
 audit-log pile.
 
-Tenant / identity headers: X-Org-Id, X-Site-Id, X-User-Id (same as orders
-#1873 / #1887).
+Identity comes from trusted authentication middleware in request.state; raw
+caller-supplied identity headers are not trusted by default.
 
 Envelope convention (same as orders #1873 / #1887):
 - AppError(status, code)     -> HTTP status + its business code (403 -> 40300,
@@ -51,16 +51,26 @@ async def authorize_upload_before_body_parse(request: Request, call_next):
         path == "/api/kb/documents"
         or (path.startswith(version_prefix) and path.endswith("/versions"))
     )
-    org_id = request.headers.get("x-org-id")
-    user_id = request.headers.get("x-user-id")
-    if is_upload and org_id and user_id:
-        user = UserContext(
-            user_id=user_id,
-            org_id=org_id,
-            site_id=request.headers.get("x-site-id", "site-global"),
+    if is_upload:
+        user_provider = request.app.dependency_overrides.get(
+            get_user_context, get_user_context
         )
-        provider = request.app.dependency_overrides.get(get_iam_client, get_iam_client)
-        iam = provider()
+        try:
+            user = user_provider(request)
+            if inspect.isawaitable(user):
+                user = await user
+        except HTTPException as exc:
+            return JSONResponse(
+                status_code=exc.status_code,
+                content=_envelope(
+                    code=exc.status_code * 100, message=str(exc.detail)
+                ),
+            )
+
+        iam_provider = request.app.dependency_overrides.get(
+            get_iam_client, get_iam_client
+        )
+        iam = iam_provider()
         if inspect.isawaitable(iam):
             iam = await iam
         try:

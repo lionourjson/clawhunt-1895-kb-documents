@@ -115,6 +115,21 @@ def client(
 
     app.dependency_overrides[app_db.get_db] = override_get_db
     app.dependency_overrides[app_deps.get_session] = override_get_db
+    from fastapi import Request
+
+    def test_user_context(request: Request):
+        org_id = request.headers.get("x-org-id")
+        user_id = request.headers.get("x-user-id")
+        if not org_id or not user_id:
+            from fastapi import HTTPException
+            raise HTTPException(status_code=422, detail="authenticated identity is required")
+        return UserContext(
+            user_id=user_id,
+            org_id=org_id,
+            site_id=request.headers.get("x-site-id", "site-global"),
+        )
+
+    app.dependency_overrides[app_deps.get_user_context] = test_user_context
     app.dependency_overrides[app_deps.get_iam_client] = lambda: iam_stub
     app.dependency_overrides[app_deps.get_association_client] = lambda: association_stub
     app.dependency_overrides[app_deps.get_audit_client] = lambda: audit_stub

@@ -14,12 +14,12 @@ The service functions and the tests stay unchanged when the real clients land.
 """
 from collections.abc import Generator
 
-from fastapi import Depends, Header
+from fastapi import HTTPException, Request
 from sqlalchemy.orm import Session
 
 from app.audit.interface import AuditClient
 from app.audit.stub import AuditStub
-from app.config import STORAGE_DIR
+from app.config import STORAGE_DIR, header_identity_stub_enabled
 from app.kb.associations import AssociationClient, AssociationStub
 from app.db import get_db
 from app.iam.interface import IamClient
@@ -56,13 +56,26 @@ def get_storage() -> ObjectStorage:
     return LocalDiskStorage(STORAGE_DIR)
 
 
-def get_user_context(
-    x_org_id: str = Header(..., min_length=1, max_length=64),
-    x_site_id: str = Header(default="site-global", max_length=64),
-    x_user_id: str = Header(..., min_length=1, max_length=64),
-) -> UserContext:
-    """Current-user identity from request headers; forwarded to IAM as-is."""
-    return UserContext(user_id=x_user_id, org_id=x_org_id, site_id=x_site_id)
+def get_user_context(request: Request) -> UserContext:
+    """Return the principal established by trusted authentication middleware.
+
+    The explicit header stub is only for local smoke runs. Production adapters
+    must set ``request.state.authenticated_user`` after authenticating the
+    caller; caller-supplied identity headers are never accepted by default.
+    """
+    principal = getattr(request.state, "authenticated_user", None)
+    if isinstance(principal, UserContext):
+        return principal
+    if header_identity_stub_enabled():
+        org_id = request.headers.get("x-org-id", "")
+        user_id = request.headers.get("x-user-id", "")
+        if org_id and user_id:
+            return UserContext(
+                user_id=user_id,
+                org_id=org_id,
+                site_id=request.headers.get("x-site-id", "site-global"),
+            )
+    raise HTTPException(status_code=422, detail="authenticated identity is required")
 
 
 def get_session() -> Generator[Session, None, None]:

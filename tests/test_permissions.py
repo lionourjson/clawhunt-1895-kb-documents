@@ -48,6 +48,27 @@ def test_unknown_user_is_403(client):
     assert response.status_code == 403
 
 
+def test_spoofed_identity_headers_are_not_authenticated(client, monkeypatch):
+    from app import dependencies
+    from app.main import app
+
+    monkeypatch.delenv("KB_ENABLE_HEADER_IDENTITY_STUB", raising=False)
+    test_override = app.dependency_overrides.pop(dependencies.get_user_context)
+    try:
+        response = upload(
+            client,
+            HEADERS_KM,
+            "handbook.pdf",
+            minimal_pdf(),
+            doc_form(),
+        )
+    finally:
+        app.dependency_overrides[dependencies.get_user_context] = test_override
+
+    assert response.status_code == 422
+    assert response.json()["code"] == 42200
+
+
 def test_forbidden_attempt_writes_nothing(client, api_session, audit_stub):
     upload(client, HEADERS_FD, "handbook.pdf", minimal_pdf(), doc_form())
     assert api_session.query(KbDocument).count() == 0

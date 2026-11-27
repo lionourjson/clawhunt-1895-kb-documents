@@ -1,8 +1,7 @@
-"""Current-user identity passed through to CRM / IAM clients.
+"""Authenticated current-user identity passed through to CRM / IAM clients.
 
-The identity comes from request headers (X-User-Id / X-Org-Id / X-Site-Id) so
-the downstream CRM stub always receives *the current user's* identity, never a
-service account.  All values are fictional in tests.
+The ASGI authentication layer supplies this context after validating the
+caller. Raw request headers are not themselves proof of identity.
 """
 from dataclasses import dataclass
 

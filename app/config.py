@@ -32,6 +32,11 @@ DATABASE_ADMIN_URL = _get(
 STORAGE_DIR = _get("KB_STORAGE_DIR", "var/storage")
 
 
+def header_identity_stub_enabled() -> bool:
+    """Enable caller-header identity only for an explicitly opted-in local stub."""
+    return _get("KB_ENABLE_HEADER_IDENTITY_STUB", "").strip().lower() == "true"
+
+
 def kb_max_file_mb() -> int:
     """Upload size limit in decimal megabytes (1 MB = 1,000,000 bytes)."""
     raw = _get("KB_MAX_FILE_MB", "50")

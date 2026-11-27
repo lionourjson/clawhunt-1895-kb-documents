@@ -72,7 +72,7 @@ app/
   models/             AuditMixin base + kb_documents / kb_document_versions /
                       kb_inventory_tasks
 alembic/              env.py + 0001_initial.py (full upgrade/downgrade)
-tests/                pytest suite (81 tests in current revision), real PostgreSQL 16
+tests/                pytest suite (83 tests in current revision), real PostgreSQL 16
 scripts/smoke.py      stdlib-only HTTP smoke against a running uvicorn
 ```
 
@@ -80,7 +80,7 @@ scripts/smoke.py      stdlib-only HTTP smoke against a running uvicorn
 
 `upload-route IAM gate before body parsing (403) → service IAM check (403) → field validation (400) → one-pass multipart staging/hash/size (413) → staged-copy content type/extension (415) → lock document row → sha256 duplicate (409) → store`
 
-`authorize_upload_before_body_parse` is ASGI middleware and uses the same IAM dependency override as the route; known unauthorized callers are rejected before FastAPI parses multipart fields. Missing identity headers continue to the normal 422 request validation. The service then reads the original upload handle once into a size-bounded `SpooledTemporaryFile`; SHA-256 is computed in that same pass. Type detection reads the staged copy and storage consumes that copy, so neither operation rewinds or rereads the original multipart handle.
+`authorize_upload_before_body_parse` resolves the principal from `request.state.authenticated_user`, which must be set by trusted authentication middleware, then checks its roles through IAM before FastAPI parses multipart fields. Caller-supplied identity headers are not accepted by default. The opt-in `KB_ENABLE_HEADER_IDENTITY_STUB=true` adapter exists only for local HTTP smoke runs and must not be enabled in deployments. Missing identity returns 422 before multipart parsing. The service then reads the original upload handle once into a size-bounded `SpooledTemporaryFile`; SHA-256 is computed in that same pass. Type detection reads the staged copy and storage consumes that copy, so neither operation rewinds or rereads the original multipart handle.
 
 Version uploads lock the owning PostgreSQL document row before checking the
 hash and assigning the next version number. Concurrent identical requests are
@@ -96,9 +96,7 @@ winner's version number.
 
 Both endpoints return the unified envelope `{"code":0,"message":"ok","data":{...},"meta":{...}}`.
 
-Tenant/identity headers (same convention as the platform's other work orders):
-`X-Org-Id` (required), `X-Site-Id` (optional, default `site-global`),
-`X-User-Id` (required).
+The production authentication layer must place an authenticated `UserContext` in `request.state.authenticated_user`; IAM then resolves that principal's role grants. Raw `X-Org-Id`, `X-Site-Id`, and `X-User-Id` headers are never trusted by the production dependency. For local smoke only, explicitly set `KB_ENABLE_HEADER_IDENTITY_STUB=true`; that opt-in stub maps fictional headers to fictional IAM grants and is not an authentication mechanism.
 
 ### POST /api/kb/documents (multipart, 201)
 
@@ -252,6 +250,7 @@ result.
 ```
 $ export APP_DATABASE_URL=postgresql+psycopg://postgres@127.0.0.1:5432/kb_docs
 $ export KB_MAX_FILE_MB=1 KB_STORAGE_DIR=<tmp dir>
+$ export KB_ENABLE_HEADER_IDENTITY_STUB=true  # local smoke only; never use in deployment
 $ .venv/Scripts/python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8321
 $ .venv/Scripts/python.exe scripts/smoke.py http://127.0.0.1:8321
  1. [PASS] GET /healthz -> 200 {ok:true}
@@ -328,7 +327,7 @@ SMOKE OK: 9/9 steps passed
 
 This section records the earlier 77-test revision and its previous smoke and migration runs. The current revision's commands and raw outcomes are in §8.7.
 
-### 8.7 Current security-fix verification
+### 8.7 Previous revision verification (historical)
 
 Python 3.14.3 and PostgreSQL 16.10. Tests use the isolated database `clawhunt_1895_test`, created by the fixture via the admin connection; each case runs in a rolled-back transaction. Command:
 
@@ -343,6 +342,35 @@ The warning is Starlette's test-client deprecation notice recommending `httpx2`.
 
 PostgreSQL migration round trip used isolated database `clawhunt_1895_migration`: `python -m alembic upgrade head`, `python -m alembic downgrade base`, then `python -m alembic upgrade head`; each returned exit status 0. The HTTP smoke ran against this revision on an isolated port, database and storage path with `KB_MAX_FILE_MB=1`; nine cases passed: health 200, allowed upload 201/queued, detail 200, disguised exe 415, oversize 413, duplicate 409, front desk 403, traversal name cleaned, missing identity 422. Terminal ended `SMOKE OK: 9/9 steps passed`.
 
+### 8.8 Current trusted-identity revision
+
+The production dependency accepts only `request.state.authenticated_user`, populated by trusted authentication middleware. A request with only caller-controlled `X-User-Id` / `X-Org-Id` values is rejected with 422 before multipart parsing. `KB_ENABLE_HEADER_IDENTITY_STUB=true` explicitly enables the fictional header mapping for local smoke only; it is not an authentication mechanism and must remain unset in deployments.
+
+Full suite command: `pytest -q` (isolated PostgreSQL test database; each case rolls back its transaction):
+
+```
+........................................................................ [ 86%]
+...........                                                              [100%]
+83 passed, 1 warning in 1.12s
+```
+
+The warning is Starlette's test-client deprecation notice recommending `httpx2`. Regression coverage includes `test_spoofed_identity_headers_are_not_authenticated`, exact-limit upload, missing identity 422, pre-parse denial, and the normal role/limit/version flows.
+
+HTTP smoke command: `python scripts/smoke.py http://127.0.0.1:8322`, run with a separate PostgreSQL database, `KB_MAX_FILE_MB=1`, temporary `KB_STORAGE_DIR`, and the local-only `KB_ENABLE_HEADER_IDENTITY_STUB=true` setting:
+
+```
+ 1. [PASS] GET /healthz -> 200 {ok:true}
+ 2. [PASS] POST /api/kb/documents (km, handbook.pdf) -> 201, version 1, task queued
+ 3. [PASS] GET /api/kb/documents/{id} -> 200, one version at kb/{org}/{doc}/1/handbook.pdf
+ 4. [PASS] POST /api/kb/documents (exe renamed to .pdf) -> 415 / 41500
+ 5. [PASS] POST /api/kb/documents (1.2 MB, KB_MAX_FILE_MB=1) -> 413 / 41300
+ 6. [PASS] POST /api/kb/documents/{id}/versions (same file again) -> 409 / existing_version_no=1
+ 7. [PASS] POST /api/kb/documents (front desk) -> 403 / 40300
+ 8. [PASS] POST /api/kb/documents (filename ../evil.pdf) -> 201, storage key cleaned
+ 9. [PASS] POST without identity headers -> 422 / 42200
+SMOKE OK: 9/9 steps passed
+```
+
 ## 9. Hard-constraint compliance
 
 * **Fictional data only** — every identifier (org-demo, site-east, space-1001,
@@ -352,7 +380,8 @@ PostgreSQL migration round trip used isolated database `clawhunt_1895_migration`
   rule has no application surface; stated explicitly rather than silently.
 * **Configuration from environment variables only** — see `.env.example`
   (`APP_DATABASE_URL`, `APP_DATABASE_ADMIN_URL`, `APP_DATABASE_TEST_URL`,
-  `KB_MAX_FILE_MB`, `KB_STORAGE_DIR`, `APP_HOST`, `APP_PORT`). No credentials
+  `KB_MAX_FILE_MB`, `KB_STORAGE_DIR`, `APP_HOST`, `APP_PORT`, and the local-only
+`KB_ENABLE_HEADER_IDENTITY_STUB` opt-in). No credentials
   are included in the example configuration.
 * **No SDK that sends data overseas** — dependencies are FastAPI/SQLAlchemy/
   Alembic/psycopg/pydantic/python-multipart/uvicorn/pytest/httpx only.
@@ -368,7 +397,7 @@ PostgreSQL migration round trip used isolated database `clawhunt_1895_migration`
 
 **Required service: PostgreSQL 16.** The integration agreement specifies PostgreSQL 16 and this project uses PostgreSQL row locks plus a partial unique index; SQLite and offline-only execution are unsupported. The test runner connects to an admin database to create `APP_DATABASE_TEST_URL` when absent. Each pytest case uses a transaction rolled back at teardown; `Base.metadata.create_all` initializes the isolated test database. For migrations or HTTP smoke, create a separate empty database and run Alembic there. Do not point test setup at production data.
 
-The HTTP smoke script sends `X-User-Id: user-km-001` for step 2 and `user-fd-001` for step 7, with org `org-demo` and site `site-east`. `IamStub` maps the former to `knowledge_manager` (201) and the latter to `front_desk` (403), as declared in `app/iam/stub.py`; there is no hidden setup or external IAM account.
+For local HTTP smoke only, `KB_ENABLE_HEADER_IDENTITY_STUB=true` lets the script send fictional `X-User-Id`/`X-Org-Id`/`X-Site-Id` values; `IamStub` maps the fictional knowledge-manager identity to 201 and front-desk identity to 403. This explicit development adapter is disabled by default and is not an authentication mechanism. Production installs must populate `request.state.authenticated_user` only after authenticating the caller.
 
 ```
 python -m venv .venv
@@ -377,6 +406,7 @@ cp .env.example .env                                          # or export the va
 export APP_DATABASE_URL=postgresql+psycopg://postgres@127.0.0.1:5432/kb_docs
 export APP_DATABASE_ADMIN_URL=postgresql+psycopg://postgres@127.0.0.1:5432/postgres
 export APP_DATABASE_TEST_URL=postgresql+psycopg://postgres@127.0.0.1:5432/kb_docs_test
+export KB_ENABLE_HEADER_IDENTITY_STUB=true  # local smoke only; unset in deployments
 .venv/Scripts/python.exe -m alembic upgrade head
 .venv/Scripts/python.exe -m pytest -q
 .venv/Scripts/python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8321

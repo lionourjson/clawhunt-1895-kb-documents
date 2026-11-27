@@ -6,6 +6,7 @@ Start the server first (example, Git Bash):
     export APP_DATABASE_URL=postgresql+psycopg://postgres@127.0.0.1:5432/kb_docs
     export KB_MAX_FILE_MB=1
     export KB_STORAGE_DIR=/tmp/kb_smoke_storage
+    export KB_ENABLE_HEADER_IDENTITY_STUB=true  # local smoke only; never use in deployment
     .venv/Scripts/python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8321
 
     .venv/Scripts/python.exe scripts/smoke.py http://127.0.0.1:8321

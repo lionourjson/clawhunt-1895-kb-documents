@@ -121,6 +121,17 @@ def test_missing_identity_headers_are_42200(client):
     assert r.json()["code"] == 42200
 
 
+def test_incomplete_identity_headers_are_42200(client):
+    r = client.post(
+        "/api/kb/documents",
+        data=doc_form(),
+        files={"file": ("handbook.pdf", minimal_pdf())},
+        headers={"X-Org-Id": "org-demo"},
+    )
+    assert r.status_code == 422
+    assert r.json()["code"] == 42200
+
+
 def test_versions_on_unknown_document_is_40400(client):
     r = upload(client, HEADERS_KM, "v2.pdf", minimal_pdf(), None,
                "/api/kb/documents/00000000-0000-4000-8000-00000000dead/versions")
