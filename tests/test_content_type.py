@@ -46,9 +46,13 @@ def test_unlisted_extension_txt_is_rejected_with_415(client):
     assert response.json()["code"] == 41500
 
 
-def test_missing_extension_is_rejected_with_415(client):
+def test_missing_extension_and_empty_content_are_rejected_with_415(client):
     response = upload(client, HEADERS_KM, "noext", minimal_html(), doc_form())
     assert response.status_code == 415
+
+    empty = upload(client, HEADERS_KM, "empty.pdf", b"", doc_form())
+    assert empty.status_code == 415
+    assert empty.json()["code"] == 41500
 
 
 @pytest.mark.parametrize(

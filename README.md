@@ -14,9 +14,8 @@ This order has **no money fields** (the unified agreement's "amounts in integer
 cents" rule therefore has nothing to apply to; see §9).
 
 All data in this deliverable is **fictional** (org-demo, site-east,
-space-1001, user-km-001, 云帆智造-style invented names are not used here —
-only invented identifiers). No real person or company information appears
-anywhere.
+space-1001, user-km-001, and other invented identifiers). No real person,
+company, or customer information appears anywhere.
 
 ---
 
@@ -256,22 +255,42 @@ $ psql -U postgres -c "select version();"
  PostgreSQL 16.10, compiled by Visual C++ build 1944, 64-bit
 ```
 
-### 8.5 Current delivery workspace checks
+### 8.5 Verification in the current delivery run
 
-Environment: Python 3.14.3, pytest 8.4.2. PostgreSQL server/client binaries and Docker are unavailable here; migration round-trip, the database-backed full suite, and HTTP smoke were not completed.
+Environment: Python 3.14.3, pytest 8.4.2, PostgreSQL 16.10. The full suite and HTTP smoke both ran against PostgreSQL; migration round-trip was run in a fresh task-specific database. Outputs below are from this delivery run.
+
+Full suite (command run from the repository root with the prepared project interpreter):
 
 ```
-$ ../deliverables/1895/.venv/Scripts/python.exe -m pytest -q tests/test_filename.py tests/test_content_type.py::test_detect_kind_unit_samples
-12 passed in 0.02s
-
-$ ../deliverables/1895/.venv/Scripts/python.exe -m pytest --collect-only -q
-57 tests collected in 0.02s
-
-$ ../deliverables/1895/.venv/Scripts/python.exe -m compileall -q app tests alembic scripts
-(exit status 0)
+57 passed, 1 warning in 0.76s
 ```
 
-The full pytest command was started, emitted database errors, and was stopped after it failed to progress without PostgreSQL. No full-suite pass is claimed for this workspace.
+The warning is Starlette's `anyio.abc.BlockingPortal` deprecation from its test client.
+
+Migration round-trip (`alembic upgrade head`, `alembic downgrade base`, `alembic upgrade head`):
+
+```
+INFO  [alembic.runtime.migration] Running upgrade  -> 0001, Initial migration for order #1895.
+INFO  [alembic.runtime.migration] Running downgrade 0001 -> , Initial migration for order #1895.
+INFO  [alembic.runtime.migration] Running upgrade  -> 0001, Initial migration for order #1895.
+```
+
+HTTP smoke (`scripts/smoke.py` against the running API):
+
+```
+ 1. [PASS] GET /healthz -> 200 {ok:true}
+ 2. [PASS] POST /api/kb/documents (km, handbook.pdf) -> 201, version 1, task queued — document_id=7c96aa1e-1435-456c-a575-e712bc09861e
+ 3. [PASS] GET /api/kb/documents/{id} -> 200, one version at kb/{org}/{doc}/1/handbook.pdf — storage_key=kb/org-demo/7c96aa1e-1435-456c-a575-e712bc09861e/1/handbook.pdf
+ 4. [PASS] POST /api/kb/documents (exe renamed to .pdf) -> 415 / 41500
+ 5. [PASS] POST /api/kb/documents (1.2 MB, KB_MAX_FILE_MB=1) -> 413 / 41300
+ 6. [PASS] POST /api/kb/documents/{id}/versions (same file again) -> 409 / existing_version_no=1
+ 7. [PASS] POST /api/kb/documents (front desk) -> 403 / 40300
+ 8. [PASS] POST /api/kb/documents (filename ../evil.pdf) -> 201, storage key cleaned — storage_key=kb/org-demo/d1a54fd1-c474-4fdc-aed0-536b7dcc3501/1/evil.pdf
+ 9. [PASS] POST without identity headers -> 422 / 42200
+SMOKE OK: 9/9 steps passed
+```
+
+Python bytecode compilation (`python -m compileall -q app tests alembic scripts`) completed with exit status 0.
 
 ## 9. Hard-constraint compliance
 

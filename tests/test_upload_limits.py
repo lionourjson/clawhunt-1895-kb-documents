@@ -18,11 +18,15 @@ def test_oversize_returns_413_when_limit_is_1mb(client, monkeypatch):
     assert body["data"]["limit_mb"] == 1
 
 
-def test_same_file_passes_when_limit_is_default_50(client, monkeypatch):
-    """The limit really comes from the environment (default 50, no hard cap)."""
-    monkeypatch.delenv("KB_MAX_FILE_MB", raising=False)
-    response = upload(client, HEADERS_KM, "big.pdf", BIG, doc_form())
+def test_file_at_exact_configured_limit_is_accepted(client, monkeypatch):
+    """Exactly 1 MiB is valid; the size check rejects only larger uploads."""
+    from tests.files import minimal_pdf
+
+    monkeypatch.setenv("KB_MAX_FILE_MB", "1")
+    exact_limit = minimal_pdf(size=1024 * 1024)
+    response = upload(client, HEADERS_KM, "exact.pdf", exact_limit, doc_form())
     assert response.status_code == 201, response.text
+    assert response.json()["data"]["size_bytes"] == 1024 * 1024
 
 
 def test_invalid_env_value_falls_back_to_50(client, monkeypatch):
