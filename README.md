@@ -129,7 +129,7 @@ task_status, storage_key, file_name, size_bytes, content_kind, sha256`.
 
 | HTTP | code | when |
 |---|---|---|
-| 400 | 40000 | business field errors (unknown `audience`, bad ISO date, `effective_from > effective_to`, non-UUID document_id) |
+| 400 | 40000 | business field errors (unknown `audience`, bad ISO date, `effective_from > effective_to`), or a missing/inactive/out-of-scope space, category, category ancestor, or owner staff reference |
 | 403 | 40300 | caller lacks the three upload roles (front desk, member viewer, unknown user) |
 | 404 | 40400 | document not found in this org / soft-deleted |
 | 409 | 40900 | sha256 already present in this document; `data.existing_version_no` carries the work-order-required existing version number |
@@ -177,10 +177,22 @@ original exception for operational handling.
 | S2-IAM identity/roles | #1895 depends on S2-IAM | `app/iam/interface.py::IamClient` | `app/iam/stub.py::IamStub` (fictional role rows) | `app/dependencies.py::get_iam_client` |
 | S2-AUDIT audit log | #1895 depends on S2-AUDIT | `app/audit/interface.py::AuditClient` | `app/audit/stub.py::AuditStub` (in-memory entries) | `app/dependencies.py::get_audit_client` |
 | S2-INFRA object storage | work order: 文件写入客户对象存储 | `app/storage/interface.py::ObjectStorage` | `app/storage/local.py::LocalDiskStorage` (root from `KB_STORAGE_DIR`) | `app/dependencies.py::get_storage` |
+| Space/category catalog and staff directory | `space_id`, `category_id`, `owner_staff_id` must resolve inside the caller's org/site | `app/kb/associations.py::AssociationClient` | `app/kb/associations.py::AssociationStub` (fictional catalog tree) | `app/dependencies.py::get_association_client` |
 
-The service functions (`app/kb/service.py`) and the tests only know the
-Protocols — swapping a pile for the real client changes one factory function
-and nothing else.
+Before `create_document` reads or persists the upload, the association client
+checks that the space, category and owner staff are active and belong to the
+request's `org_id` and `site_id`. It walks the category's `parent_id` chain to
+the root, rejecting missing or inactive ancestors, cross-space links, and
+cycles. The stub has a small fictional three-level category chain; unknown IDs
+resolve to missing records. When the real catalog and staff directory services
+are available, replace `AssociationStub` with adapters implementing
+`AssociationClient` and bind them in `get_association_client`; keep the service
+validation and tests against that interface. Invalid references return HTTP
+400 (`40000`) before a document, version, ingestion task, storage object, or
+audit event is created.
+
+The service functions (`app/kb/service.py`) and the tests use these Protocols —
+swapping a pile for the real client changes its factory binding and adapter.
 
 ## 8. Earlier verification records (from the supplied prebuilt package)
 
@@ -270,17 +282,21 @@ $ psql -U postgres -c "select version();"
 
 ### 8.5 Verification records
 
-The migration round-trip and 9-step HTTP smoke below were run during the first delivery revision; they were not rerun during this second revision. This round used Python 3.14.3, pytest 8.4.2, and PostgreSQL 16.10.
+The migration round-trip and 9-step HTTP smoke below are earlier verification records; they were not rerun in this third revision. This round used Python 3.14.3, pytest 8.4.2, and PostgreSQL 16.10.
+
+Association-specific tests (`python -m pytest -q tests/test_associations.py`):
+
+```
+14 passed, 1 warning in 0.35s
+```
 
 Full suite (`python -m pytest -q`, from the repository root):
 
 ```
-61 passed, 1 warning in 0.86s
+75 passed, 1 warning in 0.99s
 ```
 
-The suite includes four new PostgreSQL/HTTP tests for concurrent duplicate requests and storage/audit failure compensation. The warning is Starlette's test-client deprecation notice recommending `httpx2`.
-
-`python -m compileall -q app tests alembic scripts` completed with exit status 0; `git diff --check` reported no whitespace errors.
+The added association tests cover nonexistent space/category/staff IDs, org and site mismatches for each record type, inactive/missing/cyclic/wrong-space category ancestors, successful validation across a three-level category tree, and absence of partial records on invalid references. The warning is Starlette's test-client deprecation notice recommending `httpx2`.
 
 Migration round-trip (`alembic upgrade head`, `alembic downgrade base`, `alembic upgrade head`) from the first revision:
 

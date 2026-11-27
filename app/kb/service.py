@@ -32,6 +32,7 @@ from app.errors import (
 )
 from app.identity import UserContext
 from app.iam.interface import IamClient
+from app.kb.associations import AssociationClient, validate_document_associations
 from app.kb.content_types import ALLOWED_EXTENSIONS, detect_kind, extension_of
 from app.kb.filename import sanitize_filename, storage_key
 from app.models.business import KbDocument, KbDocumentVersion, KbInventoryTask
@@ -257,6 +258,7 @@ def create_document(
     auditor: AuditClient,
     iam: IamClient,
     user: UserContext,
+    associations: AssociationClient,
     *,
     file_name: str,
     upload_file,
@@ -289,6 +291,14 @@ def create_document(
     d_to = _parse_optional_date(effective_to, "effective_to")
     if d_from and d_to and d_from > d_to:
         raise bad_request("effective_from must not be after effective_to")
+
+    validate_document_associations(
+        associations,
+        user,
+        space_id=space_id,
+        category_id=category_id,
+        owner_staff_id=owner_staff_id,
+    )
 
     limit_mb = config.kb_max_file_mb()
     data = _read_limited(upload_file, limit_mb)

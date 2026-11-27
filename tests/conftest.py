@@ -24,6 +24,7 @@ from app.audit.stub import AuditStub
 from app.config import DATABASE_ADMIN_URL
 from app.iam.stub import IamStub
 from app.identity import UserContext
+from app.kb.associations import AssociationStub
 from app.models.base import Base
 from app.models.business import KbDocument, KbDocumentVersion, KbInventoryTask  # noqa: F401
 from app.storage.local import LocalDiskStorage
@@ -82,6 +83,11 @@ def audit_stub() -> AuditStub:
 
 
 @pytest.fixture()
+def association_stub() -> AssociationStub:
+    return AssociationStub()
+
+
+@pytest.fixture()
 def storage(tmp_path) -> LocalDiskStorage:
     """Per-test storage root — uploads never touch the repository tree."""
     return LocalDiskStorage(str(tmp_path / "object-storage"))
@@ -93,6 +99,7 @@ def client(
     api_session: Session,
     iam_stub: IamStub,
     audit_stub: AuditStub,
+    association_stub: AssociationStub,
     storage: LocalDiskStorage,
 ) -> Generator[object, None, None]:
     def override_get_db():
@@ -109,6 +116,7 @@ def client(
     app.dependency_overrides[app_db.get_db] = override_get_db
     app.dependency_overrides[app_deps.get_session] = override_get_db
     app.dependency_overrides[app_deps.get_iam_client] = lambda: iam_stub
+    app.dependency_overrides[app_deps.get_association_client] = lambda: association_stub
     app.dependency_overrides[app_deps.get_audit_client] = lambda: audit_stub
     app.dependency_overrides[app_deps.get_storage] = lambda: storage
     with TestClient(app) as c:

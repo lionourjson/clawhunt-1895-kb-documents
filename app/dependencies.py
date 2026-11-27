@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session
 from app.audit.interface import AuditClient
 from app.audit.stub import AuditStub
 from app.config import STORAGE_DIR
+from app.kb.associations import AssociationClient, AssociationStub
 from app.db import get_db
 from app.iam.interface import IamClient
 from app.iam.stub import IamStub
@@ -29,6 +30,7 @@ from app.storage.local import LocalDiskStorage
 
 _iam_singleton = IamStub()
 _audit_singleton = AuditStub()
+_association_singleton = AssociationStub()
 
 
 def get_iam_client() -> IamClient:
@@ -39,6 +41,11 @@ def get_iam_client() -> IamClient:
 def get_audit_client() -> AuditClient:
     """Swap for the real S2-AUDIT client here."""
     return _audit_singleton
+
+
+def get_association_client() -> AssociationClient:
+    """Swap for real S2 space, category and staff directory adapters here."""
+    return _association_singleton
 
 
 def get_storage() -> ObjectStorage:

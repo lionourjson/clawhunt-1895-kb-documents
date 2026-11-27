@@ -23,6 +23,7 @@ from sqlalchemy.orm import Session
 from app import schemas
 from app.audit.interface import AuditClient
 from app.dependencies import (
+    get_association_client,
     get_audit_client,
     get_iam_client,
     get_session,
@@ -32,6 +33,7 @@ from app.dependencies import (
 from app.errors import AppError, bad_request
 from app.identity import UserContext
 from app.iam.interface import IamClient
+from app.kb.associations import AssociationClient
 from app.kb import service
 from app.models.business import KbDocument, KbDocumentVersion
 from app.storage.interface import ObjectStorage
@@ -86,13 +88,14 @@ def create_document(
     effective_to: str = Form(default=""),
     user: UserContext = Depends(get_user_context),
     iam: IamClient = Depends(get_iam_client),
+    associations: AssociationClient = Depends(get_association_client),
     storage: ObjectStorage = Depends(get_storage),
     auditor: AuditClient = Depends(get_audit_client),
     db: Session = Depends(get_session),
 ) -> dict:
     """Work-order endpoint 1: POST /api/kb/documents (multipart)."""
     result, document = service.create_document(
-        db, storage, auditor, iam, user,
+        db, storage, auditor, iam, user, associations,
         file_name=file.filename or "",
         upload_file=file.file,
         space_id=space_id,
