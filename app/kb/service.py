@@ -96,7 +96,10 @@ def _read_limited(handle: BinaryIO, limit_mb: int) -> tuple[int, str]:
     handle.seek(0)
     try:
         while True:
-            chunk = handle.read(_CHUNK)
+            # Read at most one byte beyond the remaining allowance so an
+            # oversized upload is rejected without buffering a full extra chunk.
+            read_size = min(_CHUNK, limit_bytes - total + 1)
+            chunk = handle.read(read_size)
             if not chunk:
                 break
             total += len(chunk)

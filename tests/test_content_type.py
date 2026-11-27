@@ -1,5 +1,8 @@
 """AC1 + type rules: real content type is detected from the file header;
 extension not matching the content returns 415."""
+import io
+import zipfile
+
 import pytest
 
 from tests.files import (
@@ -73,6 +76,46 @@ def test_every_allowed_kind_is_accepted(client, name, data, kind):
     body = response.json()["data"]
     assert body["content_kind"] == kind
     assert body["storage_key"].endswith("/" + name)
+
+
+def test_ooxml_type_detection_reads_only_bounded_member_prefix(monkeypatch):
+    payload = io.BytesIO()
+    xml = (
+        b"<Types><Override ContentType=\"application/vnd.openxmlformats-officedocument."
+        b"wordprocessingml.document.main+xml\"/>"
+        + b" " * (2 * 1024 * 1024)
+        + b"</Types>"
+    )
+    with zipfile.ZipFile(payload, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("[Content_Types].xml", xml)
+
+    original_open = zipfile.ZipFile.open
+    requested_sizes = []
+
+    class BoundedReader:
+        def __init__(self, reader):
+            self.reader = reader
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.reader.close()
+
+        def read(self, size=-1):
+            requested_sizes.append(size)
+            assert 0 <= size <= 65537
+            return self.reader.read(size)
+
+    def guarded_open(archive, name, *args, **kwargs):
+        reader = original_open(archive, name, *args, **kwargs)
+        if getattr(name, "filename", name) == "[Content_Types].xml":
+            return BoundedReader(reader)
+        return reader
+
+    monkeypatch.setattr(zipfile.ZipFile, "open", guarded_open)
+    assert detect_kind(payload.getvalue()) == "docx"
+    assert requested_sizes == [65537]
 
 
 def test_detect_kind_unit_samples():

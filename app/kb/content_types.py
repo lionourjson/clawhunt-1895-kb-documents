@@ -78,13 +78,14 @@ def detect_kind_from_file(handle) -> str | None:
 def _detect_ooxml_file(handle) -> str | None:
     try:
         with zipfile.ZipFile(handle) as zf:
-            actual = next(
-                (name for name in zf.namelist() if name.lower() == "[content_types].xml"),
-                None,
-            )
-            if actual is None:
+            try:
+                actual = zf.getinfo("[Content_Types].xml")
+            except KeyError:
                 return None
-            head = zf.read(actual)[:65536].decode("utf-8", errors="ignore").lower()
+            # Only inspect the XML prefix needed for the content-type marker.
+            # ZipFile.read() would inflate the complete member before slicing.
+            with zf.open(actual) as member:
+                head = member.read(65537).decode("utf-8", errors="ignore").lower()
     except (zipfile.BadZipFile, OSError, ValueError):
         return None
     for marker, kind in OOXML_MARKERS:
@@ -94,21 +95,8 @@ def _detect_ooxml_file(handle) -> str | None:
 
 
 def _detect_ooxml(data: bytes) -> str | None:
-    try:
-        with zipfile.ZipFile(io.BytesIO(data)) as zf:
-            names = zf.namelist()
-            target = "[Content_Types].xml"
-            # some producers nest the marker file; find it anywhere
-            actual = next((n for n in names if n.lower() == target.lower()), None)
-            if actual is None:
-                return None
-            head = zf.read(actual)[:65536].decode("utf-8", errors="ignore").lower()
-    except (zipfile.BadZipFile, OSError, ValueError):
-        return None
-    for marker, kind in OOXML_MARKERS:
-        if marker in head:
-            return kind
-    return None
+    """Compatibility helper for byte samples; parse the ZIP member by prefix."""
+    return _detect_ooxml_file(io.BytesIO(data))
 
 
 def _detect_html(data: bytes) -> str | None:

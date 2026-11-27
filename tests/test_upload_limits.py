@@ -1,6 +1,11 @@
 """AC2: exceeding KB_MAX_FILE_MB returns 413; a second upload of the same file
 into the same document returns 409 with the existing version number."""
+import io
+
 import pytest
+
+from app.errors import AppError
+from app.kb.service import _read_limited
 
 from tests.files import minimal_pdf
 from tests.helpers import doc_form, sha256, upload
@@ -16,6 +21,29 @@ def test_oversize_returns_413_when_limit_is_1mb(client, monkeypatch):
     body = response.json()
     assert body["code"] == 41300
     assert body["data"]["limit_mb"] == 1
+
+
+def test_streaming_size_guard_stops_at_limit_plus_one_byte():
+    class TrackedStream(io.BytesIO):
+        def __init__(self, data):
+            super().__init__(data)
+            self.read_requests = []
+            self.bytes_returned = 0
+
+        def read(self, size=-1):
+            self.read_requests.append(size)
+            result = super().read(size)
+            self.bytes_returned += len(result)
+            return result
+
+    stream = TrackedStream(b"%PDF-" + b"x" * 2_000_000)
+    with pytest.raises(AppError) as caught:
+        _read_limited(stream, 1)
+
+    assert caught.value.status_code == 413
+    assert stream.bytes_returned == 1_000_001
+    assert max(stream.read_requests) <= 1_000_001
+    assert stream.tell() == 0
 
 
 def test_file_at_exact_decimal_mb_limit_is_accepted(client, monkeypatch):
